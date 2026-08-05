@@ -16,11 +16,17 @@ String syslogFacility = "user";          // Default facility (loaded from config
 uint16_t syslogFacilityValue = LOG_USER; // Default facility value
 String syslogAppName = "OTA";            // Default app name
 String syslogHostnameBuffer = "";        // Global buffer to keep hostname valid (avoid dangling pointer)
+fs::FS *syslogConfigFS = &SPIFFS;        // Filesystem that stores syslog.json
+
+void setSyslogConfigFS(fs::FS &fs)
+{
+  syslogConfigFS = &fs;
+}
 
 void initSyslog(String hostname)
 {
   // Load syslog configuration from file
-  File file = SPIFFS.open("/syslog.json", FILE_READ);
+  File file = syslogConfigFS->open("/syslog.json", FILE_READ);
   if (!file)
   {
     Serial.println("Failed to open syslog.json for reading");
@@ -131,7 +137,7 @@ void initSyslog(String hostname)
 void reinitSyslog(String hostname)
 {
   // Load syslog configuration from file
-  File file = SPIFFS.open("/syslog.json", FILE_READ);
+  File file = syslogConfigFS->open("/syslog.json", FILE_READ);
   if (!file)
   {
     Serial.println("Failed to open syslog.json for reading in reinitSyslog");

@@ -10,6 +10,14 @@ interface DeviceStatus {
   status: string;
   firmware_version?: string;
   build_date?: string;
+  wifi_connected?: boolean;
+  ap_mode?: boolean;
+  ota_in_progress?: boolean;
+  ota_pending?: boolean;
+  free_heap?: number;
+  sketch_size?: number;
+  free_sketch_space?: number;
+  uptime_ms?: number;
 }
 
 const HomePage: React.FC = () => {
@@ -123,8 +131,8 @@ const HomePage: React.FC = () => {
                 ステータス
               </td>
               <td className="px-6 py-4 whitespace-nowrap">
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium text-white bg-green-500">
-                  オンライン
+                <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium text-white ${deviceStatus?.wifi_connected || deviceStatus?.ap_mode ? 'bg-green-500' : 'bg-gray-500'}`}>
+                  {deviceStatus?.wifi_connected ? 'Wi-Fi接続中' : deviceStatus?.ap_mode ? 'APモード' : '未接続'}
                 </span>
               </td>
             </tr>
@@ -166,6 +174,30 @@ const HomePage: React.FC = () => {
               </td>
               <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                 {deviceStatus?.system_time || '-'}
+              </td>
+            </tr>
+            <tr className="hover:bg-gray-50">
+              <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                OTA状態
+              </td>
+              <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                {deviceStatus?.ota_in_progress ? '更新中' : deviceStatus?.ota_pending ? '予約中' : '待機中'}
+              </td>
+            </tr>
+            <tr className="hover:bg-gray-50">
+              <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                更新用空き領域
+              </td>
+              <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                {deviceStatus?.free_sketch_space ?? '-'}
+              </td>
+            </tr>
+            <tr className="hover:bg-gray-50">
+              <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                空きヒープ
+              </td>
+              <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                {deviceStatus?.free_heap ?? '-'}
               </td>
             </tr>
           </tbody>
