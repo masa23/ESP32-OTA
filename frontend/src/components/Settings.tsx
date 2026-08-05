@@ -1,5 +1,13 @@
 import React, { useState, useEffect } from 'react';
 
+interface OtaStatusPayload {
+  ota_in_progress?: boolean;
+  ota_pending?: boolean;
+  free_sketch_space?: number;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 const Settings: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'wifi' | 'firmware-config' | 'syslog' | 'ntp'>('wifi');
   const [type, setType] = useState<string>('static');
@@ -12,6 +20,8 @@ const Settings: React.FC = () => {
   const [dns1, setDns1] = useState<string>('');
   const [dns2, setDns2] = useState<string>('');
   const [otaUrl, setOtaUrl] = useState<string>('');
+  const [otaPassword, setOtaPassword] = useState<string>('');
+  const [otaStatus, setOtaStatus] = useState<string>('');
   const [result, setResult] = useState<string>('');
   const [file, setFile] = useState<File | null>(null);
   const [otaLoading, setOtaLoading] = useState<boolean>(false);
@@ -51,7 +61,7 @@ const Settings: React.FC = () => {
         } else {
           setResult('設定情報の取得に失敗しました。');
         }
-      } catch (error) {
+      } catch {
         setResult('エラーが発生しました。');
       }
     };
@@ -116,48 +126,97 @@ const Settings: React.FC = () => {
       } else {
         setResult('設定の保存に失敗しました。');
       }
-    } catch (error) {
+    } catch {
       setResult('エラーが発生しました。');
     }
   };
 
+  const isOtaUrlValid = /^https?:\/\/.+/.test(otaUrl.trim());
+
+  const monitorOtaStatus = async (otaAccepted = false) => {
+    let sawOta = otaAccepted;
+
+    for (let attempt = 0; attempt < 60; attempt++) {
+      await sleep(2000);
+
+      try {
+        const response = await fetchWithTimeout('/api/status', { cache: 'no-store' }, 5000);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        const status: OtaStatusPayload = await response.json();
+        const pending = Boolean(status.ota_pending);
+        const inProgress = Boolean(status.ota_in_progress);
+        sawOta = sawOta || pending || inProgress;
+
+        setOtaStatus(
+          `予約: ${pending ? 'あり' : 'なし'} / 更新中: ${inProgress ? 'はい' : 'いいえ'} / 空き領域: ${status.free_sketch_space ?? '-'} bytes`
+        );
+
+        if (sawOta && !pending && !inProgress) {
+          setOtaStatus('OTA処理が終了しました。デバイスの再接続を確認しています。');
+          setTimeout(() => {
+            window.location.reload();
+          }, 5000);
+          return;
+        }
+      } catch {
+        if (sawOta || attempt > 3) {
+          setOtaStatus('デバイスが再起動中です。再接続後に画面を更新します。');
+          setTimeout(() => {
+            window.location.reload();
+          }, 10000);
+          return;
+        }
+      }
+    }
+
+    setOtaLoading(false);
+    setOtaStatus('OTA状態確認がタイムアウトしました。デバイスの状態を確認してください。');
+  };
+
   const handleFirmwareUpdate = async () => {
-    // OTA URLが設定されているか確認
-    if (!otaUrl) {
-      setResult('OTA URLを入力してください。');
+    if (!isOtaUrlValid) {
+      setResult('OTA URLは http:// または https:// で入力してください。');
+      return;
+    }
+
+    if (!otaPassword.trim()) {
+      setResult('OTAパスワードを入力してください。');
       return;
     }
 
     try {
       setResult('ファームウェア更新を開始します...');
+      setOtaStatus('');
       const response = await fetchWithTimeout('/api/ota-update', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          ota_url: otaUrl
+          ota_url: otaUrl.trim(),
+          password: otaPassword
         }),
       }, 10000);  // 10秒タイムアウト
 
       if (response.ok) {
         const data = await response.json();
-        console.log('OTA response:', data);
         const message = data.message || 'ファームウェア更新が開始されました。';
         setResult(message);
-        console.log('Setting result:', message, 'Setting otaLoading to true');
-        // 30秒ローディングを表示してから再起動
         setOtaLoading(true);
-        console.log('otaLoading should now be true');
-        setTimeout(() => {
-          window.location.reload();
-        }, 30000);
+        setOtaStatus('OTA状態を確認しています...');
+        void monitorOtaStatus(true);
       } else {
-        const errorData = await response.json();
-        setResult(errorData.message || 'ファームウェア更新の開始に失敗しました。');
+        try {
+          const errorData = await response.json();
+          setResult(errorData.message || 'ファームウェア更新の開始に失敗しました。');
+        } catch {
+          setResult('ファームウェア更新の開始に失敗しました。');
+        }
       }
-    } catch (error) {
-      console.error('OTA error:', error);
+    } catch {
       setResult('エラーが発生しました。');
     }
   };
@@ -179,7 +238,7 @@ const Settings: React.FC = () => {
       } else {
         setResult('設定ファイルのダウンロードに失敗しました。');
       }
-    } catch (error) {
+    } catch {
       setResult('エラーが発生しました。');
     }
   };
@@ -224,7 +283,7 @@ const Settings: React.FC = () => {
       } else {
         setResult('設定ファイルのアップロードに失敗しました。');
       }
-    } catch (error) {
+    } catch {
       setResult('エラーが発生しました。');
     }
   };
@@ -283,7 +342,7 @@ const Settings: React.FC = () => {
       } else {
         setResult('Syslog設定の保存に失敗しました。');
       }
-    } catch (error) {
+    } catch {
       setResult('エラーが発生しました。');
     }
   };
@@ -307,7 +366,7 @@ const Settings: React.FC = () => {
       } else {
         setResult('NTP設定の保存に失敗しました。');
       }
-    } catch (error) {
+    } catch {
       setResult('エラーが発生しました。');
     }
   };
@@ -507,11 +566,21 @@ const Settings: React.FC = () => {
                   placeholder="http://example.com/firmware.bin"
                 />
               </div>
+              <div>
+                <label className="block text-sm font-medium text-gray-700 text-left">OTA パスワード</label>
+                <input
+                  type="password"
+                  value={otaPassword}
+                  onChange={(e) => setOtaPassword(e.target.value)}
+                  className="mt-1 block w-full border border-gray-300 rounded-md shadow-sm p-2"
+                  placeholder="ビルド時に設定したOTAパスワード"
+                />
+              </div>
               <div className="flex space-x-4">
                 <button
                   onClick={handleFirmwareUpdate}
-                  disabled={!otaUrl}
-                  className={`px-4 py-2 rounded transition ${otaUrl
+                  disabled={!isOtaUrlValid || !otaPassword.trim() || otaLoading}
+                  className={`px-4 py-2 rounded transition ${isOtaUrlValid && otaPassword.trim() && !otaLoading
                       ? "bg-green-600 text-white hover:bg-green-700"
                       : "bg-gray-300 text-gray-500 cursor-not-allowed"
                     }`}
@@ -519,9 +588,11 @@ const Settings: React.FC = () => {
                   ファームウェア更新
                 </button>
               </div>
+              {otaStatus && (
+                <pre className="bg-gray-100 p-4 rounded text-sm overflow-x-auto">{otaStatus}</pre>
+              )}
               <p className="text-sm text-gray-500">
-                OTA URLを入力して「設定を保存」ボタンをクリックすると、次の起動時に指定されたURLからファームウェアをダウンロードして更新を行います。
-                「ファームウェア更新」ボタンをクリックすると、即座に指定されたURLからファームウェアをダウンロードして更新を行います。
+                OTA URLとパスワードを入力して「ファームウェア更新」ボタンをクリックすると、指定されたURLからファームウェアをダウンロードして更新を行います。
               </p>
             </div>
           </section>
@@ -724,7 +795,7 @@ const Settings: React.FC = () => {
               </svg>
               <span className="text-lg font-semibold text-gray-700">ファームウェア更新中</span>
             </div>
-            <p className="text-gray-600 text-center">再接続まであと約30秒...</p>
+            <p className="text-gray-600 text-center">{otaStatus || 'OTA状態を確認しています...'}</p>
           </div>
         </div>
       )}

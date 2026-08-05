@@ -13,6 +13,8 @@
 #include <FS.h>
 #include <SPIFFS.h>
 #include <atomic>
+#include <cstdlib>
+#include <mutex>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "syslog_handler.h"
@@ -26,6 +28,20 @@
 #define HTTP_PORT 80
 #define MAX_REQUEST_BODY_SIZE (4 * 1024)  // 4KBのリクエストボディサイズ制限
 AsyncWebServer server(HTTP_PORT);
+
+// OTA
+#ifndef OTA_HOSTNAME
+#define OTA_HOSTNAME "ESP32-OTA"
+#endif
+
+#ifndef OTA_PORT
+#define OTA_PORT 3232
+#endif
+
+#ifndef OTA_PASSWORD
+#error "OTA_PASSWORD must be provided via build_flags, for example -DOTA_PASSWORD=\"your-password\""
+#endif
+static_assert(sizeof(OTA_PASSWORD) > 1, "OTA_PASSWORD must not be empty");
 
 // WiFi Config reset Pin
 const int PIN_WIFI_RESET = 18;
@@ -44,12 +60,26 @@ struct GlobalVars
 };
 
 GlobalVars globalVars;
-std::mutex requestBodyMutex;  // リクエストボディ変数の排他制御用ミューテックス
+std::mutex otaStateMutex;
+
+static fs::SPIFFSFS StorageFS;
+static const char WEB_FS_LABEL[] = "spiffs";
+static const char STORAGE_FS_LABEL[] = "storage";
+static const char DISABLED_WEB_FS_LABEL[] = "__webfs_disabled__";
+static const char WEB_FS_BASE[] = "/spiffs";
+static const char STORAGE_FS_BASE[] = "/storage";
+static fs::FS *DataFS = &StorageFS;
+static bool webFSOTAEnabled = false;
+
+fs::FS &dataFS()
+{
+  return *DataFS;
+}
 
 // WiFi設定の読み込み
 JsonDocument loadWiFiConfig()
 {
-  File file = SPIFFS.open("/wifi.json", FILE_READ);
+  File file = dataFS().open("/wifi.json", FILE_READ);
   if (!file)
   {
     Serial.println("Failed to open file for reading");
@@ -93,7 +123,6 @@ void initWiFi()
   }
 
   Serial.println("wifi.json loaded");
-  Serial.println("WiFi: " + json.as<String>());
   globalVars.SSID = json["ssid"].as<String>();
   globalVars.PASSWORD = json["password"].as<String>();
 
@@ -111,26 +140,51 @@ void initWiFi()
     if (json["ipaddress"] != "" && json["gateway"] != "" && json["netmask"] != "")
     {
       IPAddress ipaddr, gateway, netmask;
-      ipaddr.fromString(json["ipaddress"].as<String>());
-      gateway.fromString(json["gateway"].as<String>());
-      netmask.fromString(json["netmask"].as<String>());
+      if (!ipaddr.fromString(json["ipaddress"].as<String>()) ||
+          !gateway.fromString(json["gateway"].as<String>()) ||
+          !netmask.fromString(json["netmask"].as<String>()))
+      {
+        Serial.println("Invalid static IP configuration");
+        syslogLog("Invalid static IP configuration", LOG_ERR);
+        wifiAPMode();
+        return;
+      }
 
       if (json["nameservers"].is<JsonArray>() && json["nameservers"].size() >= 2)
       {
         IPAddress dns1, dns2;
-        dns1.fromString(json["nameservers"][0].as<String>());
-        dns2.fromString(json["nameservers"][1].as<String>());
-        WiFi.config(ipaddr, gateway, netmask, dns1, dns2);
+        if (!dns1.fromString(json["nameservers"][0].as<String>()) ||
+            !dns2.fromString(json["nameservers"][1].as<String>()))
+        {
+          Serial.println("Invalid DNS server configuration");
+          syslogLog("Invalid DNS server configuration", LOG_ERR);
+          wifiAPMode();
+          return;
+        }
+        if (!WiFi.config(ipaddr, gateway, netmask, dns1, dns2))
+        {
+          Serial.println("Failed to configure static IP");
+          syslogLog("Failed to configure static IP", LOG_ERR);
+          wifiAPMode();
+          return;
+        }
       }
       else
       {
-        WiFi.config(ipaddr, gateway, netmask);
+        if (!WiFi.config(ipaddr, gateway, netmask))
+        {
+          Serial.println("Failed to configure static IP");
+          syslogLog("Failed to configure static IP", LOG_ERR);
+          wifiAPMode();
+          return;
+        }
       }
     }
     else
     {
       Serial.println("Missing static IP configuration fields");
       syslogLog("Missing static IP configuration fields", LOG_ERR);
+      wifiAPMode();
       return;
     }
   }
@@ -143,6 +197,7 @@ void initWiFi()
   {
     Serial.println("Invalid type field in wifi.json");
     syslogLog("Invalid type field in wifi.json", LOG_ERR);
+    wifiAPMode();
     return;
   }
 
@@ -157,6 +212,7 @@ void initWiFi()
     {
       Serial.println("Failed to connect to WiFi");
       syslogLog("Failed to connect to WiFi", LOG_ERR);
+      wifiAPMode();
       return;
     }
   }
@@ -179,153 +235,182 @@ void initWiFi()
 void resetWiFi()
 {
   // WiFiの設定を削除
-  SPIFFS.remove("/wifi.json");
+  dataFS().remove("/wifi.json");
   Serial.println("WiFi settings deleted");
 }
 
-// HTTP OTA機能
-void httpOTA(const String &url)
+String getStoredOtaUrl()
 {
-  globalVars.otaInProgress.store(true);  // OTA開始フラグ（アトミック）
+  std::lock_guard<std::mutex> lock(otaStateMutex);
+  return globalVars.OTA_URL;
+}
+
+void setStoredOtaUrl(const String &url)
+{
+  std::lock_guard<std::mutex> lock(otaStateMutex);
+  globalVars.OTA_URL = url;
+}
+
+bool scheduleHttpOTA(const String &url)
+{
+  std::lock_guard<std::mutex> lock(otaStateMutex);
+  if (globalVars.otaInProgress.load() || globalVars.otaUrlPending.load())
+  {
+    return false;
+  }
+
+  globalVars.OTA_URL = url;
+  globalVars.otaUrlPending.store(true);
+  return true;
+}
+
+bool takeScheduledHttpOTA(String &url)
+{
+  std::lock_guard<std::mutex> lock(otaStateMutex);
+  if (!globalVars.otaUrlPending.load() || globalVars.otaInProgress.load())
+  {
+    return false;
+  }
+
+  url = globalVars.OTA_URL;
+  globalVars.otaUrlPending.store(false);
+  globalVars.otaInProgress.store(true);
+  return true;
+}
+
+bool isValidOtaPassword(JsonDocument &json)
+{
+  String password = json["password"].as<String>();
+  String otaPassword = json["ota_password"].as<String>();
+  return password == OTA_PASSWORD || otaPassword == OTA_PASSWORD;
+}
+
+// HTTP OTA機能
+bool httpOTA(const String &url)
+{
+  globalVars.otaInProgress.store(true);
   syslogPrintf(LOG_INFO, "Starting HTTP OTA from %s", url.c_str());
   Serial.printf("Starting HTTP OTA from %s\n", url.c_str());
 
   HTTPClient http;
-  http.begin(url);
+  bool updateStarted = false;
+  bool success = false;
+
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setConnectTimeout(10000);
   http.setTimeout(30000);
-  
-  int httpResponseCode = http.GET();
 
-  if (httpResponseCode == 200)
+  do
   {
+    if (!http.begin(url))
+    {
+      syslogLog("HTTP OTA failed: invalid URL", LOG_ERR);
+      Serial.println("HTTP OTA failed: invalid URL");
+      break;
+    }
+
+    int httpResponseCode = http.GET();
+    if (httpResponseCode != HTTP_CODE_OK)
+    {
+      syslogPrintf(LOG_ERR, "HTTP GET failed: %d", httpResponseCode);
+      Serial.printf("HTTP GET failed: %d\n", httpResponseCode);
+      break;
+    }
+
     int contentLength = http.getSize();
+    if (contentLength <= 0)
+    {
+      syslogLog("HTTP OTA failed: missing content length", LOG_ERR);
+      Serial.println("HTTP OTA failed: missing content length");
+      break;
+    }
+
     syslogPrintf(LOG_INFO, "Firmware size: %d bytes", contentLength);
     Serial.printf("Firmware size: %d bytes\n", contentLength);
 
-    if (Update.begin(contentLength))
-    {
-      WiFiClient *client = http.getStreamPtr();
-      
-      // 小さなチャンクでデータを読み込み、頻繁にタスク切替を許可
-      const size_t bufferSize = 1024;
-      uint8_t buffer[bufferSize];
-      size_t totalWritten = 0;
-      int lastProgress = 0;
-      int chunkCounter = 0;
-      
-      while (totalWritten < contentLength && client->connected())
-      {
-        size_t available = client->available();
-        if (available > 0)
-        {
-          size_t toRead = min(available, bufferSize);
-          size_t bytesRead = client->read(buffer, toRead);
-          
-          if (bytesRead > 0)
-          {
-            size_t written = Update.write(buffer, bytesRead);
-            if (written != bytesRead)
-            {
-              syslogPrintf(LOG_ERR, "Write error: %d != %d", written, bytesRead);
-              Serial.printf("Write error: %d != %d\n", written, bytesRead);
-              Update.abort();
-              http.end();
-              return;
-            }
-            totalWritten += written;
-            
-            // 進捗表示（10%ごと）
-            int progress = (totalWritten * 100) / contentLength;
-            if (progress != lastProgress && progress % 10 == 0)
-            {
-              syslogPrintf(LOG_INFO, "OTA Progress: %d%%", progress);
-              Serial.printf("OTA Progress: %d%%\n", progress);
-              lastProgress = progress;
-            }
-          }
-        }
-        
-        // 毎回タスク切替とウォッチドッグリセット
-        yield();
-        esp_task_wdt_reset();
-        delay(1);
-        
-        // 頻繁に追加のタスク切替
-        chunkCounter++;
-        if (chunkCounter % 10 == 0)
-        {
-          yield();
-          delay(5);
-        }
-      }
-      
-      // 接続の確認
-      if (!client->connected())
-      {
-        syslogPrintf(LOG_ERR, "OTA download: connection lost at %d/%d bytes", totalWritten, contentLength);
-        Serial.printf("OTA download: connection lost at %d/%d bytes\n", totalWritten, contentLength);
-        Update.abort();
-        http.end();
-        return;
-      }
-
-      if (totalWritten == contentLength)
-      {
-        syslogPrintf(LOG_INFO, "OTA download complete: %d bytes", totalWritten);
-        Serial.printf("OTA download complete: %d bytes\n", totalWritten);
-
-        if (Update.end())
-        {
-          syslogLog("OTA update finished successfully", LOG_INFO);
-          Serial.println("OTA update finished successfully");
-          globalVars.rebootFlag = true;
-        }
-        else
-        {
-          syslogPrintf(LOG_ERR, "OTA update failed: %s", Update.errorString());
-          Serial.printf("OTA update failed: %s\n", Update.errorString());
-        }
-      }
-      else
-      {
-        syslogPrintf(LOG_ERR, "OTA download failed: %d/%d bytes written", totalWritten, contentLength);
-        Serial.printf("OTA download failed: %d/%d bytes written\n", totalWritten, contentLength);
-        Update.abort();
-      }
-    }
-    else
+    if (!Update.begin(contentLength))
     {
       syslogPrintf(LOG_ERR, "Not enough space to begin OTA: %d bytes required", contentLength);
       Serial.printf("Not enough space to begin OTA: %d bytes required\n", contentLength);
+      break;
     }
-  }
-  else
+    updateStarted = true;
+
+    WiFiClient *client = http.getStreamPtr();
+    const size_t bufferSize = 1024;
+    uint8_t buffer[bufferSize];
+    size_t totalWritten = 0;
+    int lastProgress = -1;
+
+    while (http.connected() && totalWritten < (size_t)contentLength)
+    {
+      size_t available = client->available();
+      if (available > 0)
+      {
+        size_t toRead = min(available, bufferSize);
+        int bytesRead = client->readBytes(buffer, toRead);
+
+        if (bytesRead <= 0)
+        {
+          delay(1);
+          continue;
+        }
+
+        size_t written = Update.write(buffer, bytesRead);
+        if (written != (size_t)bytesRead)
+        {
+          syslogPrintf(LOG_ERR, "Write error: %u != %d", (unsigned int)written, bytesRead);
+          Serial.printf("Write error: %u != %d\n", (unsigned int)written, bytesRead);
+          break;
+        }
+
+        totalWritten += written;
+
+        int progress = (totalWritten * 100) / contentLength;
+        if (progress != lastProgress && progress % 10 == 0)
+        {
+          syslogPrintf(LOG_INFO, "OTA Progress: %d%%", progress);
+          Serial.printf("OTA Progress: %d%%\n", progress);
+          lastProgress = progress;
+        }
+      }
+
+      ArduinoOTA.handle();
+      esp_task_wdt_reset();
+      delay(1);
+    }
+
+    if (totalWritten != (size_t)contentLength)
+    {
+      syslogPrintf(LOG_ERR, "OTA download failed: %u/%d bytes written", (unsigned int)totalWritten, contentLength);
+      Serial.printf("OTA download failed: %u/%d bytes written\n", (unsigned int)totalWritten, contentLength);
+      break;
+    }
+
+    syslogPrintf(LOG_INFO, "OTA download complete: %u bytes", (unsigned int)totalWritten);
+    Serial.printf("OTA download complete: %u bytes\n", (unsigned int)totalWritten);
+
+    if (!Update.end())
+    {
+      syslogPrintf(LOG_ERR, "OTA update failed: %s", Update.errorString());
+      Serial.printf("OTA update failed: %s\n", Update.errorString());
+      break;
+    }
+
+    success = true;
+    syslogLog("OTA update finished successfully", LOG_INFO);
+    Serial.println("OTA update finished successfully");
+    globalVars.rebootFlag = true;
+  } while (false);
+
+  if (!success && updateStarted)
   {
-    syslogPrintf(LOG_ERR, "HTTP GET failed: %d", httpResponseCode);
-    Serial.printf("HTTP GET failed: %d\n", httpResponseCode);
+    Update.abort();
   }
 
   http.end();
-  globalVars.otaInProgress.store(false);  // OTA終了フラグ（アトミック）
-}
-
-// OTA処理を実行するFreeRTOSタスク関数
-void otaTask(void *pvParameters)
-{
-  String otaUrl = *((String *)pvParameters);
-  delete (String *)pvParameters;  // メモリ解放
-  
-  Serial.println("OTA Task started");
-  syslogPrintf(LOG_INFO, "OTA Task started for %s", otaUrl.c_str());
-  
-  httpOTA(otaUrl);
-  
-  Serial.println("OTA Task finished");
-  syslogLog("OTA Task finished", LOG_INFO);
-  
-  vTaskDelete(NULL);  // タスク自身を削除
+  globalVars.otaInProgress.store(false);
+  return success;
 }
 
 void onNotFound(AsyncWebServerRequest *request)
@@ -339,8 +424,6 @@ void onNotFound(AsyncWebServerRequest *request)
   request->send(SPIFFS, "/web/index.html", "text/html");
 }
 
-String requestBody;  // リクエストボディ格納用（ミューテックスで保護）
-
 void sendErrorResponse(AsyncWebServerRequest *request, int code, const char *message)
 {
   JsonDocument json;
@@ -349,29 +432,67 @@ void sendErrorResponse(AsyncWebServerRequest *request, int code, const char *mes
   request->send(code, "application/json", json.as<String>());
 }
 
-void postWiFi(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
+void clearRequestBody(AsyncWebServerRequest *request)
 {
-  // リクエストボディサイズチェック
+  free(request->_tempObject);
+  request->_tempObject = nullptr;
+}
+
+bool collectRequestBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total, String &body)
+{
   if (total > MAX_REQUEST_BODY_SIZE)
   {
+    clearRequestBody(request);
     sendErrorResponse(request, 413, "Request body too large");
-    return;
+    return false;
   }
 
-  // ミューテックスで排他制御
-  std::lock_guard<std::mutex> lock(requestBodyMutex);
-  
-  // WiFiのSSIDとパスワードを受け取る
   if (index == 0)
   {
-    requestBody = "";
+    clearRequestBody(request);
+    request->_tempObject = malloc(total + 1);
+    if (request->_tempObject == nullptr)
+    {
+      sendErrorResponse(request, 500, "Failed to allocate request body");
+      return false;
+    }
   }
-  requestBody += String((char *)data).substring(0, len);
+
+  char *buffer = static_cast<char *>(request->_tempObject);
+  if (buffer == nullptr)
+  {
+    sendErrorResponse(request, 400, "Invalid request body");
+    return false;
+  }
+
+  if (index + len > total)
+  {
+    clearRequestBody(request);
+    sendErrorResponse(request, 400, "Invalid request body");
+    return false;
+  }
+
+  memcpy(buffer + index, data, len);
+  if (index + len != total)
+  {
+    return false;
+  }
+
+  buffer[total] = '\0';
+  body = String(buffer);
+  clearRequestBody(request);
+  return true;
+}
+
+void postWiFi(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
+{
+  String requestBody;
+  if (!collectRequestBody(request, data, len, index, total, requestBody))
+  {
+    return;
+  }
 
   JsonDocument json;
-  if (index + len != total)
-    return;
-
   DeserializationError error = deserializeJson(json, requestBody);
   // エラー処理
   if (error)
@@ -380,7 +501,7 @@ void postWiFi(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t 
     return;
   }
 
-  Serial.println("WiFi: " + json.as<String>());
+  Serial.println("WiFi config received");
 
   if (json["ssid"] == "")
   {
@@ -422,8 +543,12 @@ void postWiFi(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t 
       if (json["nameservers"].is<JsonArray>() && json["nameservers"].size() >= 2)
       {
         IPAddress dns1, dns2;
-        dns1.fromString(json["nameservers"][0].as<String>());
-        dns2.fromString(json["nameservers"][1].as<String>());
+        if (!dns1.fromString(json["nameservers"][0].as<String>()) ||
+            !dns2.fromString(json["nameservers"][1].as<String>()))
+        {
+          sendErrorResponse(request, 400, "Invalid DNS server");
+          return;
+        }
         if (!WiFi.config(ipaddress, gateway, netmask, dns1, dns2))
         {
           sendErrorResponse(request, 500, "Failed to set IP address");
@@ -456,7 +581,7 @@ void postWiFi(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t 
   }
 
   // WiFiのSSIDとパスワードを保存
-  File file = SPIFFS.open("/wifi.json", FILE_WRITE);
+  File file = dataFS().open("/wifi.json", FILE_WRITE);
   if (!file)
   {
     sendErrorResponse(request, 500, "Failed to open file for writing");
@@ -475,7 +600,7 @@ void postWiFi(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t 
 
 JsonDocument jsonReadFile(String fileName)
 {
-  File file = SPIFFS.open(fileName, FILE_READ);
+  File file = dataFS().open(fileName, FILE_READ);
   if (!file)
   {
     Serial.println("Failed to open file for reading");
@@ -501,8 +626,14 @@ void getConfig(AsyncWebServerRequest *request)
   JsonDocument wifi = jsonReadFile("/wifi.json");
   if (wifi.isNull())
   {
-    sendErrorResponse(request, 500, "Failed to read wifi.json");
-    return;
+    wifi["ssid"] = "";
+    wifi["password"] = "";
+    wifi["hostname"] = globalVars.HOSTNAME;
+    wifi["type"] = "dhcp";
+    wifi["ipaddress"] = "";
+    wifi["gateway"] = "";
+    wifi["netmask"] = "";
+    wifi["nameservers"].to<JsonArray>();
   }
   json["wifi"] = wifi;
 
@@ -515,7 +646,7 @@ void getConfig(AsyncWebServerRequest *request)
   json["hostname"] = hostname;
 
   // OTA URLを返す
-  json["ota_url"] = globalVars.OTA_URL;
+  json["ota_url"] = getStoredOtaUrl();
 
   // Load syslog.json
   JsonDocument syslog = jsonReadFile("/syslog.json");
@@ -533,31 +664,29 @@ void getConfig(AsyncWebServerRequest *request)
 
 void triggerOTAUpdate(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
 {
-  // リクエストボディサイズチェック
-  if (total > MAX_REQUEST_BODY_SIZE)
+  String requestBody;
+  if (!collectRequestBody(request, data, len, index, total, requestBody))
   {
-    sendErrorResponse(request, 413, "Request body too large");
     return;
   }
 
-  // ミューテックスで排他制御
-  std::lock_guard<std::mutex> lock(requestBodyMutex);
-
-  // リクエストボディの処理
-  if (index == 0)
+  if (globalVars.otaInProgress.load() || globalVars.otaUrlPending.load())
   {
-    requestBody = "";
+    sendErrorResponse(request, 409, "OTA already in progress");
+    return;
   }
-  requestBody += String((char *)data).substring(0, len);
 
   JsonDocument json;
-  if (index + len != total)
-    return;
-
   DeserializationError error = deserializeJson(json, requestBody);
   if (error)
   {
     sendErrorResponse(request, 400, "Invalid JSON");
+    return;
+  }
+
+  if (!isValidOtaPassword(json))
+  {
+    sendErrorResponse(request, 401, "Invalid OTA password");
     return;
   }
 
@@ -569,66 +698,35 @@ void triggerOTAUpdate(AsyncWebServerRequest *request, uint8_t *data, size_t len,
     return;
   }
 
-  // OTA URLをグローバル変数に保存
-  globalVars.OTA_URL = otaUrl;
-
-  json.clear();
-  json["status"] = "ok";
-  json["message"] = "OTA update started";
-  request->send(200, "application/json", json.as<String>());
-
-  // OTAがすでに進行中でないか確認
-  if (globalVars.otaInProgress.load())
+  if (!otaUrl.startsWith("http://") && !otaUrl.startsWith("https://"))
   {
-    syslogLog("OTA already in progress, ignoring new request", LOG_WARNING);
-    Serial.println("OTA already in progress, ignoring new request");
+    sendErrorResponse(request, 400, "OTA URL must start with http:// or https://");
     return;
   }
 
-  // OTA処理を別タスクで開始（非同期実行）
-  String *otaUrlPtr = new String(otaUrl);
-  BaseType_t ret = xTaskCreate(
-    otaTask,           // タスク関数
-    "OTA_Task",        // タスク名
-    8192,              // スタックサイズ（8KB）
-    (void *)otaUrlPtr, // タスクパラメータ
-    1,                 // 優先度
-    NULL               // タスクハンドル（不要）
-  );
-
-  if (ret != pdPASS)
+  if (!scheduleHttpOTA(otaUrl))
   {
-    syslogLog("Failed to create OTA task", LOG_ERR);
-    Serial.println("Failed to create OTA task");
-    delete otaUrlPtr;
+    sendErrorResponse(request, 409, "OTA already in progress");
+    return;
   }
+
+  json.clear();
+  json["status"] = "ok";
+  json["message"] = "OTA update scheduled";
+  request->send(202, "application/json", json.as<String>());
 }
 
 // Handler for POST /api/syslog
 void postSyslog(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
 {
-  // リクエストボディサイズチェック
-  if (total > MAX_REQUEST_BODY_SIZE)
+  String requestBody;
+  if (!collectRequestBody(request, data, len, index, total, requestBody))
   {
-    sendErrorResponse(request, 413, "Request body too large");
     return;
   }
-
-  // ミューテックスで排他制御
-  std::lock_guard<std::mutex> lock(requestBodyMutex);
-  static String localRequestBody;  // ローカルバッファ
-
-  if (index == 0)
-  {
-    localRequestBody = "";
-  }
-  localRequestBody += String((char *)data).substring(0, len);
 
   JsonDocument json;
-  if (index + len != total)
-    return;
-
-  DeserializationError error = deserializeJson(json, localRequestBody);
+  DeserializationError error = deserializeJson(json, requestBody);
   if (error)
   {
     sendErrorResponse(request, 400, "Invalid JSON");
@@ -646,18 +744,21 @@ void postSyslog(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_
       
       // Update wifi.json to persist the new hostname
       JsonDocument wifiJson = loadWiFiConfig();
-      wifiJson["hostname"] = globalVars.HOSTNAME;
-      File wifiFile = SPIFFS.open("/wifi.json", FILE_WRITE);
-      if (wifiFile)
+      if (!wifiJson.isNull())
       {
-        serializeJson(wifiJson, wifiFile);
-        wifiFile.close();
+        wifiJson["hostname"] = globalVars.HOSTNAME;
+        File wifiFile = dataFS().open("/wifi.json", FILE_WRITE);
+        if (wifiFile)
+        {
+          serializeJson(wifiJson, wifiFile);
+          wifiFile.close();
+        }
       }
     }
   }
 
   // Save Syslog settings
-  File file = SPIFFS.open("/syslog.json", FILE_WRITE);
+  File file = dataFS().open("/syslog.json", FILE_WRITE);
   if (!file)
   {
     sendErrorResponse(request, 500, "Failed to open file for writing");
@@ -679,40 +780,33 @@ void postSyslog(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_
 // Handler for POST /api/ntp
 void postNtp(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
 {
-  // リクエストボディサイズチェック
-  if (total > MAX_REQUEST_BODY_SIZE)
+  String requestBody;
+  if (!collectRequestBody(request, data, len, index, total, requestBody))
   {
-    sendErrorResponse(request, 413, "Request body too large");
     return;
   }
-
-  // ミューテックスで排他制御
-  std::lock_guard<std::mutex> lock(requestBodyMutex);
-  static String localRequestBody;  // ローカルバッファ
-
-  if (index == 0)
-  {
-    localRequestBody = "";
-  }
-  localRequestBody += String((char *)data).substring(0, len);
 
   JsonDocument json;
-  if (index + len != total)
-    return;
-
-  DeserializationError error = deserializeJson(json, localRequestBody);
+  DeserializationError error = deserializeJson(json, requestBody);
   if (error)
   {
     sendErrorResponse(request, 400, "Invalid JSON");
     return;
   }
 
+  String ntpServer = json["ntp_server"].as<String>();
+  if (ntpServer.length() == 0)
+  {
+    sendErrorResponse(request, 400, "NTP server is not set");
+    return;
+  }
+
   // 保存用JSONドキュメント作成
   JsonDocument ntpJson;
-  ntpJson["ntp_server"] = json["ntp_server"].as<String>();
+  ntpJson["ntp_server"] = ntpServer;
 
   // 保存
-  File file = SPIFFS.open("/ntp.json", FILE_WRITE);
+  File file = dataFS().open("/ntp.json", FILE_WRITE);
   if (!file)
   {
     sendErrorResponse(request, 500, "Failed to open file for writing");
@@ -722,7 +816,7 @@ void postNtp(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t i
   file.close();
 
   // メモリ内の変数も更新
-  globalVars.NTP_SERVER = json["ntp_server"].as<String>();
+  globalVars.NTP_SERVER = ntpServer;
 
   // NTP設定を動的に適用（再起動なし）
   configTime(9 * 3600L, 0, globalVars.NTP_SERVER.c_str());
@@ -773,6 +867,15 @@ void getStatus(AsyncWebServerRequest *request)
   IPAddress dns = WiFi.dnsIP();
   json["dns_server"] = dns.toString();
 
+  json["wifi_connected"] = WiFi.status() == WL_CONNECTED;
+  json["ap_mode"] = WiFi.getMode() == WIFI_AP;
+  json["ota_in_progress"] = globalVars.otaInProgress.load();
+  json["ota_pending"] = globalVars.otaUrlPending.load();
+  json["free_heap"] = ESP.getFreeHeap();
+  json["sketch_size"] = ESP.getSketchSize();
+  json["free_sketch_space"] = ESP.getFreeSketchSpace();
+  json["uptime_ms"] = millis();
+
   // Get system time (ESP32 internal time from NTP)
   time_t now = time(nullptr);
   struct tm *timeinfo = localtime(&now);
@@ -786,28 +889,14 @@ void getStatus(AsyncWebServerRequest *request)
 
 void postConfig(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
 {
-  // リクエストボディサイズチェック
-  if (total > MAX_REQUEST_BODY_SIZE)
+  String requestBody;
+  if (!collectRequestBody(request, data, len, index, total, requestBody))
   {
-    sendErrorResponse(request, 413, "Request body too large");
     return;
   }
-
-  // ミューテックスで排他制御
-  std::lock_guard<std::mutex> lock(requestBodyMutex);
-
-  // 設定ファイルの更新
-  if (index == 0)
-  {
-    requestBody = "";
-  }
-  requestBody += String((char *)data).substring(0, len);
 
   JsonDocument json;
-  if (index + len != total)
-    return;
-
-  Serial.println("Request Body: " + requestBody);
+  Serial.println("Config update request received");
   DeserializationError error = deserializeJson(json, requestBody);
   // エラー処理
   if (error)
@@ -819,29 +908,47 @@ void postConfig(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_
   // WiFi 設定を保存
   if (!json["wifi"].isNull())
   {
-    File wifiFile = SPIFFS.open("/wifi.json", FILE_WRITE);
-    if (wifiFile)
+    File wifiFile = dataFS().open("/wifi.json", FILE_WRITE);
+    if (!wifiFile)
     {
-      serializeJson(json["wifi"], wifiFile);
-      wifiFile.close();
+      sendErrorResponse(request, 500, "Failed to open wifi.json for writing");
+      return;
     }
+    serializeJson(json["wifi"], wifiFile);
+    wifiFile.close();
   }
 
   // OTA URLを保存
   if (!json["ota_url"].isNull())
   {
-    globalVars.OTA_URL = json["ota_url"].as<String>();
+    setStoredOtaUrl(json["ota_url"].as<String>());
   }
 
   // Syslog 設定を保存
   if (!json["syslog"].isNull())
   {
-    File syslogFile = SPIFFS.open("/syslog.json", FILE_WRITE);
-    if (syslogFile)
+    File syslogFile = dataFS().open("/syslog.json", FILE_WRITE);
+    if (!syslogFile)
     {
-      serializeJson(json["syslog"], syslogFile);
-      syslogFile.close();
+      sendErrorResponse(request, 500, "Failed to open syslog.json for writing");
+      return;
     }
+    serializeJson(json["syslog"], syslogFile);
+    syslogFile.close();
+  }
+
+  if (!json["ntp_server"].isNull())
+  {
+    JsonDocument ntpJson;
+    ntpJson["ntp_server"] = json["ntp_server"].as<String>();
+    File ntpFile = dataFS().open("/ntp.json", FILE_WRITE);
+    if (!ntpFile)
+    {
+      sendErrorResponse(request, 500, "Failed to open ntp.json for writing");
+      return;
+    }
+    serializeJson(ntpJson, ntpFile);
+    ntpFile.close();
   }
 
   json.clear();
@@ -869,67 +976,46 @@ bool suffixMatch(const char *str, const char *suffix)
   return strcmp(str + strLen - suffixLen, suffix) == 0;
 }
 
-void webServer()
+void initOTA()
 {
-  // Web Server
-  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
-  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "*");
-  server.on("/api/wifi", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, postWiFi);
-  server.on("/api/config", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, postConfig);
-  server.on("/api/syslog", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, postSyslog);
-  server.on("/api/ntp", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, postNtp);
-  server.on("/api/config", HTTP_GET, getConfig);
-  server.on("/api/status", HTTP_GET, getStatus);
-  server.on("/api/ota-update", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, triggerOTAUpdate);
-  server.serveStatic("/", SPIFFS, "/web/").setDefaultFile("index.html");
-  server.onNotFound(onNotFound);
-  server.begin();
-}
-
-void setup()
-{
-  // WiFi DeleteのPINを設定 (プルアップ抵抗を使用)
-  pinMode(PIN_WIFI_RESET, INPUT_PULLUP);
-
-  Serial.begin(115200);
-  if (!SPIFFS.begin(true))
+  if (WiFi.status() != WL_CONNECTED && WiFi.getMode() != WIFI_AP)
   {
-    Serial.println("SPIFFS Mount Failed");
+    Serial.println("OTA skipped: WiFi is not ready");
+    syslogLog("OTA skipped: WiFi is not ready", LOG_WARNING);
     return;
   }
-  // WiFiの初期化
-  initWiFi();
 
-  // Syslogの初期化
-  initSyslog(globalVars.HOSTNAME);
-
-  // Web Serverの初期化
-  webServer();
-
-  // OTAの初期化
-  JsonDocument wifiConfig = loadWiFiConfig();
-  String hostname = wifiConfig["hostname"].as<String>();
+  String hostname = globalVars.HOSTNAME;
   if (hostname == "")
   {
-    hostname = "ESP32";
+    hostname = OTA_HOSTNAME;
   }
 
-  // NTPサーバ設定を読み込み
-  JsonDocument ntp = jsonReadFile("/ntp.json");
-  if (!ntp.isNull())
-  {
-    globalVars.NTP_SERVER = ntp["ntp_server"].as<String>();
-  }
   ArduinoOTA.setHostname(hostname.c_str());
+  ArduinoOTA.setPort(OTA_PORT);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.setPartitionLabel(webFSOTAEnabled ? WEB_FS_LABEL : DISABLED_WEB_FS_LABEL);
   ArduinoOTA.onStart([]()
-                     {Serial.println("Start OTA"); 
-                      syslogLog("Start OTA", LOG_INFO); });
+                     {
+                       String type = "firmware";
+                       if (ArduinoOTA.getCommand() == U_SPIFFS)
+                       {
+                         type = "filesystem";
+                         SPIFFS.end();
+                       }
+                       Serial.println("Start OTA update: " + type);
+                       syslogPrintf(LOG_INFO, "Start OTA update: %s", type.c_str()); });
   ArduinoOTA.onEnd([]()
                    {Serial.println("\nEnd OTA");
                     syslogLog("End OTA", LOG_INFO); });
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total)
-                        {Serial.printf("Progress: %u%%\r", (progress / (total / 100)));
-                         syslogPrintf(LOG_INFO, "OTA Progress: %u%%", (progress / (total / 100))); });
+                        {
+                          if (total > 0)
+                          {
+                            unsigned int percent = (progress * 100) / total;
+                            Serial.printf("Progress: %u%%\r", percent);
+                            syslogPrintf(LOG_INFO, "OTA Progress: %u%%", percent);
+                          } });
   ArduinoOTA.onError([](ota_error_t error)
                      {
     Serial.printf("Error[%u]: ", error);
@@ -952,6 +1038,68 @@ void setup()
     } });
   ArduinoOTA.begin();
 
+  Serial.printf("OTA ready: %s port %d\n", hostname.c_str(), OTA_PORT);
+}
+
+void webServer()
+{
+  // Web Server
+  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
+  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "*");
+  server.on("/api/wifi", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, postWiFi);
+  server.on("/api/config", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, postConfig);
+  server.on("/api/syslog", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, postSyslog);
+  server.on("/api/ntp", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, postNtp);
+  server.on("/api/config", HTTP_GET, getConfig);
+  server.on("/api/status", HTTP_GET, getStatus);
+  server.on("/api/ota-update", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, triggerOTAUpdate);
+  server.serveStatic("/", SPIFFS, "/web/").setDefaultFile("index.html").setTryGzipFirst(true);
+  server.onNotFound(onNotFound);
+  server.begin();
+}
+
+void setup()
+{
+  // WiFi DeleteのPINを設定 (プルアップ抵抗を使用)
+  pinMode(PIN_WIFI_RESET, INPUT_PULLUP);
+
+  Serial.begin(115200);
+  bool storageMounted = StorageFS.begin(true, STORAGE_FS_BASE, 10, STORAGE_FS_LABEL);
+  if (!SPIFFS.begin(true, WEB_FS_BASE, 10, WEB_FS_LABEL))
+  {
+    Serial.println("SPIFFS Mount Failed");
+    return;
+  }
+  if (!storageMounted)
+  {
+    Serial.println("StorageFS unavailable, using Web SPIFFS for data and disabling filesystem OTA");
+    DataFS = &SPIFFS;
+  }
+  else
+  {
+    webFSOTAEnabled = true;
+  }
+  setSyslogConfigFS(dataFS());
+
+  // WiFiの初期化
+  initWiFi();
+
+  // Syslogの初期化
+  initSyslog(globalVars.HOSTNAME);
+
+  // NTPサーバ設定を読み込み
+  JsonDocument ntp = jsonReadFile("/ntp.json");
+  if (!ntp.isNull())
+  {
+    globalVars.NTP_SERVER = ntp["ntp_server"].as<String>();
+  }
+
+  // Web Serverの初期化
+  webServer();
+
+  // OTAの初期化
+  initOTA();
+
   // タイムゾーンの設定
   configTime(9 * 3600L, 0, globalVars.NTP_SERVER.c_str());
 
@@ -960,12 +1108,16 @@ void setup()
 
 void loop()
 {
-  // OTA実行中はその他の処理をスキップ
-  if (globalVars.otaInProgress.load())
+  // OTAの処理
+  if (WiFi.status() == WL_CONNECTED || WiFi.getMode() == WIFI_AP)
   {
     ArduinoOTA.handle();
-    delay(100);
-    return;
+  }
+
+  String scheduledOtaUrl;
+  if (takeScheduledHttpOTA(scheduledOtaUrl))
+  {
+    httpOTA(scheduledOtaUrl);
   }
 
   // WiFiのリセット
@@ -1015,18 +1167,5 @@ void loop()
     ESP.restart();
   }
 
-  // OTA URLが設定されている場合、HTTP OTAを実行（排他制御済み）
-  if (globalVars.OTA_URL.length() > 0 &&
-      !globalVars.otaInProgress.load() &&
-      !globalVars.otaUrlPending.exchange(true))  // アトミックにフラグを設定
-  {
-    String otaUrl = globalVars.OTA_URL;
-    globalVars.OTA_URL = ""; // OTA URLをクリア
-    globalVars.otaUrlPending.store(false); // フラグを解放
-    httpOTA(otaUrl);
-  }
-
-  // OTAの処理
-  ArduinoOTA.handle();
   delay(100);
 }
